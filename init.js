@@ -126,9 +126,8 @@ var animate_endScale;
 
 //////////////////////////////////////////////////////////////////////  Load-targets
 var elementsLoaded = 0;                                             //  Track objects to load
-const ELEMENTS_TO_LOAD = 268;                                       //  80 squares: normal, selected, targeted + 8 meshes
+const ELEMENTS_TO_LOAD = 260;                                       //  80 squares: normal, selected, targeted + 8 meshes
                                                                     //  (DefaultLoadingManager excludes JSON meshes)
-                                                                    //  +8 audio files
                                                                     //  +1 game logic WebASM module
                                                                     //  +1 evaluation WebASM module
                                                                     //  +1 tree-search WebASM module
@@ -431,37 +430,14 @@ function initPiece(symbol, index, geometry)
 
 function initSounds()
   {
-    select_mp3 = new Audio();
-    select_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    select_mp3.src = 'obj/mp3/select.mp3';
-
-    deselect_mp3 = new Audio();
-    deselect_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    deselect_mp3.src = 'obj/mp3/deselect.mp3';
-
-    commit_mp3 = new Audio();
-    commit_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    commit_mp3.src = 'obj/mp3/commit.mp3';
-
-    promote_mp3 = new Audio();
-    promote_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    promote_mp3.src = 'obj/mp3/promote.mp3';
-
-    chime_mp3 = new Audio();
-    chime_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    chime_mp3.src = 'obj/mp3/chime.mp3';
-
-    error_mp3 = new Audio();
-    error_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    error_mp3.src = 'obj/mp3/error.mp3';
-
-    switch_mp3 = new Audio();
-    switch_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    switch_mp3.src = 'obj/mp3/switch.mp3';
-
-    setup_mp3 = new Audio();
-    setup_mp3.addEventListener('canplaythrough', () => { elementsLoaded++; loadTotalReached(); }, { once: true });
-    setup_mp3.src = 'obj/mp3/setup.mp3';
+    select_mp3 = new Audio('obj/mp3/select.mp3');
+    deselect_mp3 = new Audio('obj/mp3/deselect.mp3');
+    commit_mp3 = new Audio('obj/mp3/commit.mp3');
+    promote_mp3 = new Audio('obj/mp3/promote.mp3');
+    chime_mp3 = new Audio('obj/mp3/chime.mp3');
+    error_mp3 = new Audio('obj/mp3/error.mp3');
+    switch_mp3 = new Audio('obj/mp3/switch.mp3');
+    setup_mp3 = new Audio('obj/mp3/setup.mp3');
   }
 
 function initEvents()

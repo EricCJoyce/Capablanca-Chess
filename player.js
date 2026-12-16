@@ -3,6 +3,9 @@ const STATUS_BOOK_LOOKUP = 1;                                       //  Call to 
 const STATUS_SEARCHING = 2;                                         //  This branch has been pushed/initialized as root, and negamax is in some state.
 const STATUS_DONE_SEARCH = 3;                                       //  No Negamax search is active for this branch; 'depth' is the last completed depth.
 
+const STATUS_FAILED_SEARCH = 4;                                     //  Do not retry a failed search on this branch; retain the last completed result.
+const STATUS_NO_MOVE = 5;                                           //  No verified legal move is available (e.g. a terminal position).
+
 const NEGAMAX_STATUS_IDLE           = 0x00;                         //  (See C++ code) No search running. Awaiting instructions.
 const NEGAMAX_STATUS_RUNNING        = 0x01;                         //  (See C++ code) Search running.
 const NEGAMAX_STATUS_DONE           = 0x02;                         //  (See C++ code) Search complete.
@@ -14,6 +17,10 @@ const NEGAMAX_STATUS_ERROR          = 0xFF;                         //  (See C++
 const NEGAMAX_CTRL_STOP_REQUESTED   = 0x01;                         //  (See C++ code) Set this byte in commandFlags to request that the present search stop.
 const NEGAMAX_CTRL_HARD_ABORT       = 0x02;                         //  (See C++ code) Set this byte in commandFlags to request that the present search abort.
 const NEGAMAX_CTRL_STOP_TIME        = 0x04;                         //  (See C++ code) Request that the present search stop because its time budget has expired.
+
+                                                                    //  Per-frame search limits. One pulse preserves the original scheduling behavior.
+const _NEGAMAX_HEARTBEAT_BUDGET_MS = 0.5;                           //  Soft time allowance for additional search pulses (milliseconds).
+const _NEGAMAX_HEARTBEAT_MAX_PULSES = 4;                            //  Up to four pulses per frame; set to 1 to disable batching.
 
 /* A.I. Player class for CAPABLANCA CHESS. */
 class Player
@@ -408,7 +415,6 @@ class Player
     stepMyTurn()
       {
         var branch;
-        var status;
                                                                     //  Pondering branches describe possible positions after the opponent moves.
                                                                     //  As soon as the opponent has actually moved, retain only the branch matching
                                                                     //  the real position.
@@ -432,16 +438,11 @@ class Player
               break;
 
             case STATUS_SEARCHING:
-              status = this.pulseSearch(0);
-                                                                    //  A future clock strategist may ask Negamax to stop because time has expired.
-                                                                    //  In that case, use the last COMPLETED iterative-deepening result.
-              if(status == NEGAMAX_STATUS_STOP_TIME)
-                {
-                  if(this.hasUsableMove(branch))
-                    this.playBestMove(branch);
-                  else
-                    console.error('Pluto: time stop occurred before any usable move was completed.');
-                }
+              this.pulseSearch(0);
+                                                                    //  On interruption or failure, use the last COMPLETED iteration,
+                                                                    //  or a legal fallback if no iteration has been completed.
+              if(branch.status == STATUS_FAILED_SEARCH)
+                this.playBestMove(branch);
               break;
 
             case STATUS_DONE_SEARCH:
@@ -453,6 +454,13 @@ class Player
                   this.initializeSearch(0, this.currentPly);
                 }
               break;
+
+            case STATUS_FAILED_SEARCH:
+              this.playBestMove(branch);
+              break;
+
+            case STATUS_NO_MOVE:
+              break;                                                //  No legal action. Leave adjudication to the game logic.
 
             default:
               console.error('Pluto: unknown branch status on AI turn: ' + branch.status);
@@ -505,6 +513,11 @@ class Player
                 this.advancePonderingBranch();
               break;
 
+            case STATUS_FAILED_SEARCH:
+            case STATUS_NO_MOVE:
+              this.advancePonderingBranch();                        //  No further search on this branch.
+              break;
+
             default:
               console.error('Pluto: unknown branch status while pondering: ' + branch.status);
               this.advancePonderingBranch();
@@ -555,56 +568,81 @@ class Player
         status = this.negamaxEngine.instance.exports.getStatus();
         activeIndex = this.findActiveBranchIndex();
 
-        if(status == NEGAMAX_STATUS_DONE)
-          {
-            if(activeIndex >= 0)
-              this.harvestCompletedSearch(activeIndex);
-            else
-              {
-                console.warn('Pluto: Negamax is DONE but its search ID matches no retained branch.');
-                this.collectNodes(-1);
-              }
-            return;
-          }
-
         if(status == NEGAMAX_STATUS_RUNNING)
           {
-            this.negamaxEngine.instance.exports.setControlFlag(NEGAMAX_CTRL_STOP_REQUESTED);
-            this.negamaxEngine.instance.exports.negamax();
-            status = this.negamaxEngine.instance.exports.getStatus();
+            try
+              {
+                this.negamaxEngine.instance.exports.setControlFlag(NEGAMAX_CTRL_STOP_REQUESTED);
+                this.negamaxEngine.instance.exports.negamax();
+                status = this.negamaxEngine.instance.exports.getStatus();
+              }
+            catch(error)
+              {
+                console.error('Pluto: error while stopping obsolete search.', error);
+                status = NEGAMAX_STATUS_ERROR;
+              }
           }
 
-        if(status == NEGAMAX_STATUS_STOP_REQUESTED ||
-           status == NEGAMAX_STATUS_STOP_TIME      ||
-           status == NEGAMAX_STATUS_ABORTED        ||
-           status == NEGAMAX_STATUS_ERROR)
+        if(status == NEGAMAX_STATUS_DONE && activeIndex >= 0 &&
+           this.branches[activeIndex].status == STATUS_SEARCHING)
+          this.harvestCompletedSearch(activeIndex);                 //  Harvest only ONCE, if not already harvested.
+        else
           {
             this.collectNodes(activeIndex);
             if(activeIndex >= 0 && this.branches[activeIndex].status == STATUS_SEARCHING)
-              this.branches[activeIndex].status = STATUS_DONE_SEARCH;
+              {                                                     //  An intentional stop during pondering is not a failed search.
+                if(status == NEGAMAX_STATUS_STOP_REQUESTED)
+                  this.branches[activeIndex].status = STATUS_DONE_SEARCH;
+                else
+                  this.branches[activeIndex].status = STATUS_FAILED_SEARCH;
+              }
           }
-        else if(status != NEGAMAX_STATUS_IDLE && status != NEGAMAX_STATUS_DONE)
-          console.error('Pluto: unexpected Negamax status while stopping obsolete search: ' + status);
 
         return;
       }
 
-    /* Pulse exactly one active Negamax search once.
-       Terminal statuses are never pulsed again. */
+    /* Advance one active Negamax search, within the per-frame pulse and time limits.
+       Terminal statuses are never pulsed again.
+       Reaching a frame limit merely yields to the renderer; it does NOT stop the search or discard its DFS stack. */
     pulseSearch(branchIndex)
       {
         var status;
-        var activeIndex;
+        var branch;
+        var pulses, deadline;
+
+        branch = this.branches[branchIndex];
+        if(this.findActiveBranchIndex() != branchIndex)
+          {
+            console.error('Pluto: active Negamax search ID does not match its branch.');
+            this.stopObsoleteSearch();
+            branch.status = STATUS_FAILED_SEARCH;
+            return NEGAMAX_STATUS_ERROR;
+          }
 
         status = this.negamaxEngine.instance.exports.getStatus();
 
         if(status == NEGAMAX_STATUS_RUNNING)
           {
-            this.negamaxEngine.instance.exports.negamax();
-            status = this.negamaxEngine.instance.exports.getStatus();
+            try
+              {
+                pulses = 0;
+                                                                    //  With a single-pulse limit, do not even query the clock.
+                deadline = (_NEGAMAX_HEARTBEAT_MAX_PULSES > 1) ? performance.now() + _NEGAMAX_HEARTBEAT_BUDGET_MS : 0;
+                do
+                  {
+                    this.negamaxEngine.instance.exports.negamax();
+                    status = this.negamaxEngine.instance.exports.getStatus();
+                    pulses++;
+                  }
+                                                                    //  Check time BETWEEN pulses; an individual pulse cannot be interrupted.
+                while(status == NEGAMAX_STATUS_RUNNING && pulses < _NEGAMAX_HEARTBEAT_MAX_PULSES && performance.now() < deadline);
+              }
+            catch(error)
+              {
+                console.error('Pluto: Negamax pulse failed.', error);
+                status = NEGAMAX_STATUS_ERROR;
+              }
           }
-
-        activeIndex = this.findActiveBranchIndex();
 
         switch(status)
           {
@@ -612,32 +650,23 @@ class Player
               break;
 
             case NEGAMAX_STATUS_DONE:
-              if(activeIndex >= 0)
-                this.harvestCompletedSearch(activeIndex);
-              else
-                {
-                  console.error('Pluto: completed Negamax result has no matching branch ID.');
-                  this.collectNodes(-1);
-                }
+              this.harvestCompletedSearch(branchIndex);
               break;
 
             case NEGAMAX_STATUS_STOP_REQUESTED:
             case NEGAMAX_STATUS_STOP_TIME:
             case NEGAMAX_STATUS_ABORTED:
             case NEGAMAX_STATUS_ERROR:
-              this.collectNodes(activeIndex);
-              if(activeIndex >= 0 && this.branches[activeIndex].status == STATUS_SEARCHING)
-                this.branches[activeIndex].status = STATUS_DONE_SEARCH;
-              break;
-
-            case NEGAMAX_STATUS_IDLE:
-              console.error('Pluto: branch is marked SEARCHING while Negamax is IDLE.');
-              if(branchIndex >= 0 && branchIndex < this.branches.length)
-                this.branches[branchIndex].status = STATUS_DONE_SEARCH;
+              if(status == NEGAMAX_STATUS_ERROR)
+                console.error('Pluto: Negamax reported a search error.');
+              this.collectNodes(branchIndex);
+              branch.status = STATUS_FAILED_SEARCH;
               break;
 
             default:
-              console.error('Pluto: unknown Negamax status: ' + status);
+              console.error('Pluto: unexpected Negamax status during search: ' + status);
+              this.collectNodes(branchIndex);
+              branch.status = STATUS_FAILED_SEARCH;
               break;
           }
 
@@ -652,18 +681,21 @@ class Player
         var depthAchieved;
         var targetDepth;
         var score;
+        var from, to, promo;
         var i;
 
         if(branchIndex < 0 || branchIndex >= this.branches.length)
           return false;
 
         branch = this.branches[branchIndex];
+        if(branch.status != STATUS_SEARCHING || this.negamaxEngine.instance.exports.getStatus() != NEGAMAX_STATUS_DONE)
+          return false;
 
         if(this.negamaxEngine.instance.exports.getSearchId() != branch.id)
           {
             console.error('Pluto: refusing stale Negamax result (search ID mismatch).');
             this.collectNodes(-1);
-            branch.status = STATUS_DONE_SEARCH;
+            branch.status = STATUS_FAILED_SEARCH;
             return false;
           }
 
@@ -672,30 +704,40 @@ class Player
             {
               console.error('Pluto: refusing stale Negamax result (root game-state mismatch).');
               this.collectNodes(branchIndex);
-              branch.status = STATUS_DONE_SEARCH;
+              branch.status = STATUS_FAILED_SEARCH;
               return false;
             }
 
         depthAchieved = this.negamaxEngine.instance.exports.finalDepthAchieved();
         targetDepth = this.negamaxEngine.instance.exports.getTargetDepth();
         score = this.negamaxEngine.instance.exports.finalScore();
+        from = this.negamaxOutputBuffer[_GAMESTATE_BYTE_SIZE + 1];  //  Capablanca encodes source, destination and promotion/castling information.
+        to = this.negamaxOutputBuffer[_GAMESTATE_BYTE_SIZE + 2];
+        promo = this.negamaxOutputBuffer[_GAMESTATE_BYTE_SIZE + 3];
 
         this.collectNodes(branchIndex);
 
-        if(depthAchieved != targetDepth)
+        if(depthAchieved < 1 || depthAchieved != targetDepth || targetDepth != branch.targetDepth || depthAchieved < branch.depth)
           {
-            console.error('Pluto: completed search reports depth ' + depthAchieved +
-                          ' but target depth was ' + targetDepth + '.');
-            branch.status = STATUS_DONE_SEARCH;
+            console.error('Pluto: unexpected completed search depth: ' + depthAchieved + ' (expected ' + branch.targetDepth + ').');
+            branch.status = STATUS_FAILED_SEARCH;
+            return false;
+          }
+
+        if(!Number.isFinite(score) || !this.isLegalMove(branch, from, to, promo))
+          {
+            console.error('Pluto: refusing Negamax result with invalid score or illegal move.');
+            branch.status = STATUS_FAILED_SEARCH;
             return false;
           }
 
         this.printTTStats(depthAchieved);
-
-        for(i = 0; i < _MOVE_BYTE_SIZE; i++)
-          branch.bestMove[i] = this.negamaxOutputBuffer[_GAMESTATE_BYTE_SIZE + 1 + i];
-
-        branch.depth = Math.max(branch.depth, depthAchieved);
+                                                                    //  Only NOW commit the complete result. Never pair an older depth
+                                                                    //  with a newer move or score from a rejected iteration.
+        branch.bestMove[0] = from;
+        branch.bestMove[1] = to;
+        branch.bestMove[2] = promo;
+        branch.depth = depthAchieved;
         branch.score = score;
         branch.status = STATUS_DONE_SEARCH;
 
@@ -759,7 +801,8 @@ class Player
         var i;
 
         for(i = 0; i < this.branches.length; i++)
-          if(!this.branches[i].bookHit && this.branches[i].depth < this.maxPly)
+          if(!this.branches[i].bookHit && this.branches[i].depth < this.maxPly &&
+             this.branches[i].status != STATUS_FAILED_SEARCH && this.branches[i].status != STATUS_NO_MOVE)
             return false;
 
         return true;
@@ -774,14 +817,16 @@ class Player
         var branch;
         var i;
 
-        branch = {gamestate: new Uint8Array(_GAMESTATE_BYTE_SIZE),
-                  id:        this.searchId++,
-                  bestMove:  [_NOTHING, _NOTHING, _NO_PROMO],
-                  depth:     0,
-                  status:    STATUS_UNSEARCHED,
-                  nodeCtr:   0,
-                  bookHit:   false,
-                  score:     0.0};
+        branch = {gamestate:   new Uint8Array(_GAMESTATE_BYTE_SIZE),
+                  id:          this.searchId++,
+                  bestMove:   [_NOTHING, _NOTHING, _NO_PROMO],      //  Last completed result (or validated book move).
+                  legalMoves:  null,                                //  Lazily generated; the first legal move is our emergency fallback.
+                  depth:       0,
+                  targetDepth: 0,                                   //  Depth requested for this branch's active iteration.
+                  status:      STATUS_UNSEARCHED,
+                  nodeCtr:     0,
+                  bookHit:     false,
+                  score:       0.0};
 
         for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)
           branch.gamestate[i] = gamestate[i];
@@ -801,6 +846,11 @@ class Player
           this.evaluationInputGameStateBuffer[i] = gameStateBuffer[i];
 
         len = this.evaluationEngine.instance.exports.getMoves_eval();
+        if(!Number.isInteger(len) || len < 0 || len > _MAX_MOVES)
+          {
+            console.error('Pluto: invalid opponent move count: ' + len);
+            return;
+          }
         moves = [];
 
         for(i = 0; i < len; i++)
@@ -814,6 +864,11 @@ class Player
               buffer4[j] = this.evaluationOutputMovesBuffer[i * (_MOVE_BYTE_SIZE + 5) + _MOVE_BYTE_SIZE + j];
 
             moves[moves.length - 1].score = new DataView(buffer4.buffer, buffer4.byteOffset, 4).getInt32(0, true);
+            if(!this.validMoveEncoding(...moves[moves.length - 1].move))
+              {
+                console.error('Pluto: invalid opponent move.');
+                return;
+              }
           }
 
         moves.sort((a, b) => b.score - a.score);
@@ -844,6 +899,7 @@ class Player
         this.negamaxEngine.instance.exports.resetNodesSearched();
                                                                     //  Increase transposition table generation (potentially rolling over).
         this.negamaxEngine.instance.exports.incTranspoTableGeneration();
+        this.negamaxEngine.instance.exports.ageHistoryTable();
 
         return;
       }
@@ -854,7 +910,7 @@ class Player
     /* Attempt an opening-book lookup for a particular branch.
        The callback is tied to the immutable branch ID, never to mutable branchIterator.
        A stale response is simply ignored. */
-    lookup(branchIndex = this.branchIterator)
+    lookup(branchIndex=this.branchIterator)
       {
         var request;
         var branchId;
@@ -867,6 +923,12 @@ class Player
         if(this.branches[branchIndex].status != STATUS_UNSEARCHED)
           return;
 
+        if(this.legalMovesForBranch(this.branches[branchIndex]).length == 0)
+          {
+            this.branches[branchIndex].status = STATUS_NO_MOVE;
+            return;
+          }
+
         branchId = this.branches[branchIndex].id;
         params = 'sendRequest=pluto';
         for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)
@@ -878,19 +940,20 @@ class Player
         request.open('POST', 'obj/sess/lookup.php', true);
         request.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
         request.setRequestHeader('Cache-Control', 'no-cache');
+        request.timeout = 5000;                                     //  A slow/unavailable book server must not hold up search indefinitely.
 
         request.onreadystatechange = () =>
           {
             var index;
             var parse;
-            var j;
+            var from, to, promo;
 
             if(request.readyState != 4)
               return;
 
             index = this.findBranchById(branchId);
-            if(index < 0)                                           //  The branch was pruned while the request was out.
-              return;
+            if(index < 0 || this.branches[index].status != STATUS_BOOK_LOOKUP)
+              return;                                               //  The branch was pruned or the lookup is no longer pending.
 
             this.branches[index].status = STATUS_DONE_SEARCH;       //  Any lookup failure simply means: search normally.
 
@@ -901,21 +964,44 @@ class Player
             if(parse[0] != 'capablancachess' || parse[1] != 'found')
               return;
 
-            parse = parse[2].split(',');
-            if(parse.length < _MOVE_BYTE_SIZE)
+            if(typeof parse[2] != 'string')
               {
-                console.warn('Pluto: malformed opening-book move.');
+                console.warn('Pluto: missing opening-book move.');
                 return;
               }
 
-            for(j = 0; j < _MOVE_BYTE_SIZE; j++)
-              this.branches[index].bestMove[j] = parseInt(parse[j]);
+            parse = parse[2].split(',');
+            if(parse.length < _MOVE_BYTE_SIZE)
+              {
+                console.warn('Pluto: incomplete opening-book move.');
+                return;
+              }
+            from = /^[0-9]+$/.test(parse[0].trim()) ? Number(parse[0]) : _NOTHING;
+            to = /^[0-9]+$/.test(parse[1].trim()) ? Number(parse[1]) : -1;
+            promo = /^[0-9]+$/.test(parse[2].trim()) ? Number(parse[2]) : -1;
+            if(!this.isLegalMove(this.branches[index], from, to, promo))
+              {
+                console.warn('Pluto: malformed or illegal opening-book move.');
+                return;                                             //  Treat it as a book miss.
+              }
+
+            this.branches[index].bestMove[0] = from;
+            this.branches[index].bestMove[1] = to;
+            this.branches[index].bestMove[2] = promo;
 
             this.branches[index].bookHit = true;
             this.branches[index].status = STATUS_DONE_SEARCH;
           };
 
-        request.send(params);
+        try
+          {
+            request.send(params);
+          }
+        catch(error)
+          {
+            console.warn('Pluto: opening-book request failed.', error);
+            this.branches[branchIndex].status = STATUS_DONE_SEARCH;
+          }
         return;
       }
 
@@ -932,20 +1018,34 @@ class Player
           return false;
 
         branch = this.branches[branchIndex];
+        if(this.legalMovesForBranch(branch).length == 0)
+          {
+            branch.status = STATUS_NO_MOVE;
+            return false;
+          }
         targetDepth = Math.max(1, Math.min(this.maxPly, targetDepth));
 
         for(i = 0; i < _GAMESTATE_BYTE_SIZE; i++)
           this.negamaxInputBuffer[i] = branch.gamestate[i];
 
-        this.branchIterator = branchIndex;
-        this.currentPly = targetDepth;
+        this.branchIterator = branchIndex;                          //  Do NOT change currentPly, the target of the entire pondering round.
+        branch.targetDepth = targetDepth;
 
-        this.negamaxEngine.instance.exports.unsetControlFlag(0xFF);
-        this.negamaxEngine.instance.exports.resetNodesSearched();
-        this.negamaxEngine.instance.exports.setSearchId(branch.id);
-        this.negamaxEngine.instance.exports.setTargetDepth(targetDepth);
-        this.prepareRepetitionPathPrefix(branch);
-        this.negamaxEngine.instance.exports.initSearch();
+        try
+          {
+            this.negamaxEngine.instance.exports.unsetControlFlag(0xFF);
+            this.negamaxEngine.instance.exports.resetNodesSearched();
+            this.negamaxEngine.instance.exports.setSearchId(branch.id);
+            this.negamaxEngine.instance.exports.setTargetDepth(targetDepth);
+            this.prepareRepetitionPathPrefix(branch);
+            this.negamaxEngine.instance.exports.initSearch();
+          }
+        catch(error)
+          {
+            console.error('Pluto: could not initialize Negamax.', error);
+            branch.status = STATUS_FAILED_SEARCH;
+            return false;
+          }
 
         branch.status = STATUS_SEARCHING;
         return true;
@@ -1001,9 +1101,79 @@ class Player
         return -1;
       }
 
+    /* Verify wire-format ranges. The third byte and castling geometry are defined
+       by the game logic; legality is established by the full generated triplet. */
+    validMoveEncoding(a, b, promo)
+      {
+        return (Number.isInteger(a) && a >= 0 && a < _NOTHING &&
+                Number.isInteger(b) && b >= 0 && b < _NOTHING &&
+                Number.isInteger(promo) && promo >= 0 && promo <= 255);
+      }
+
+    /* Cache legal moves for the immutable branch in the private evaluator.
+       A ponder root includes the current real position as its additional history prefix. */
+    legalMovesForBranch(branch)
+      {
+        if(branch.legalMoves != null)
+          return branch.legalMoves;
+
+        var moves = [];
+        try
+          {
+            const engine = this.evaluationEngine.instance.exports;
+            this.evaluationInputGameStateBuffer.set(branch.gamestate);
+            if(!engine.isTerminal_eval())
+              {
+                engine.repetitionState_eval();
+                const canonical = new Uint8Array(this.evaluationOutputRepetitionEncBuffer);
+                let occurrences = 1 + this.repetitionHistoryOccurrences(canonical);
+                if(!this.byteArrCmp(branch.gamestate, gameStateBuffer))
+                  {
+                    this.evaluationInputGameStateBuffer.set(gameStateBuffer);
+                    engine.repetitionState_eval();
+                    if(canonical.every((byte, i) => byte == this.evaluationOutputRepetitionEncBuffer[i]))
+                      occurrences++;
+                  }
+
+                if(engine.historyVerdict_eval(occurrences) != 1)    //  HISTORY_DRAW (as in the C++ engine).
+                  {
+                    this.evaluationInputGameStateBuffer.set(branch.gamestate);
+                    const len = engine.getMoves_eval();
+                    if(!Number.isInteger(len) || len < 1 || len > _MAX_MOVES)
+                      throw new Error('Invalid legal-move count: ' + len);
+
+                    for(let i = 0; i < len; i++)
+                      {
+                        const offset = i * (_MOVE_BYTE_SIZE + 5);
+                        const a = this.evaluationOutputMovesBuffer[offset];
+                        const b = this.evaluationOutputMovesBuffer[offset + 1];
+                        const promo = this.evaluationOutputMovesBuffer[offset + 2];
+                        if(!this.validMoveEncoding(a, b, promo))
+                          throw new Error('Invalid move from generator: ' + a + ', ' + b + ', ' + promo);
+                        moves.push([a, b, promo]);
+                      }
+                  }
+              }
+          }
+        catch(error)
+          {
+            console.error('Pluto: could not obtain legal moves.', error);
+            moves = [];                                             //  Never trust a partial list.
+          }
+
+        branch.legalMoves = moves;
+        return moves;
+      }
+
+    isLegalMove(branch, a, b, promo)
+      {
+        return (branch != null && this.validMoveEncoding(a, b, promo) &&
+                this.legalMovesForBranch(branch).some(move => move[0] == a && move[1] == b && move[2] == promo));
+      }
+
     hasUsableMove(branch)
       {
-        return (branch != null && branch.bestMove[0] != _NOTHING && branch.bestMove[1] != _NOTHING);
+        return (branch != null && this.isLegalMove(branch, branch.bestMove[0], branch.bestMove[1], branch.bestMove[2]));
       }
 
     /* Compare two encoded game states byte-for-byte. */
@@ -1028,15 +1198,32 @@ class Player
 
     playBestMove(branch)
       {
-        if(!this.hasUsableMove(branch))
+        if(branch == null || !this.byteArrCmp(gameStateBuffer, branch.gamestate))
           {
-            console.error('Pluto: refusing to play an unset best move.');
+            console.error('Pluto: refusing a move for an obsolete position.');
             return;
           }
 
-        Select_A = branch.bestMove[0];
-        Select_B = branch.bestMove[1];
-        PromotionTarget = branch.bestMove[2];
+        if(this.hasUsableMove(branch))
+          {
+            Select_A = branch.bestMove[0];
+            Select_B = branch.bestMove[1];
+            PromotionTarget = branch.bestMove[2];
+          }
+        else
+          {                                                         //  Emergency fallback is independent of the completed result.
+            const moves = this.legalMovesForBranch(branch);
+            if(moves.length == 0)
+              {
+                branch.status = STATUS_NO_MOVE;
+                console.warn('Pluto: no verified legal move available.');
+                return;
+              }
+            Select_A = moves[0][0];
+            Select_B = moves[0][1];
+            PromotionTarget = moves[0][2];
+            console.warn('Pluto: playing legal fallback move ' + Select_A + ', ' + Select_B + ', ' + PromotionTarget + '.');
+          }
 
         if(this.team == 'Black')
           {
@@ -1082,6 +1269,11 @@ class Player
 
     commitRealMove(a, b, promo)
       {
+                                                                    //  Freeze the old repetition context before mutating it.
+        if(this.negamaxEngine != null)
+          this.stopObsoleteSearch();
+
+
         this.evaluationInputGameStateBuffer.set(gameStateBuffer);   //  Canonicalize the position we are ABOUT TO LEAVE.
         this.evaluationEngine.instance.exports.repetitionState_eval();
         gameEngine.instance.exports.makeMove_client(a, b, promo);   //  Commit the actual move.
@@ -1092,6 +1284,33 @@ class Player
           this.appendRepetitionHistory(this.evaluationOutputRepetitionEncBuffer);
 
         return;
+      }
+
+    repetitionHistoryOccurrences(repetitionState)
+      {
+        const len = this.repetitionHistoryLength();
+        var count = 0;
+        var i, j, equal;
+
+        for(i = 0; i < len; i++)
+          {
+            const offset = 4 + i * _REPETITION_STATE_BYTE_SIZE;
+            equal = true;
+
+            for(j = 0; j < _REPETITION_STATE_BYTE_SIZE; j++)
+              {
+                if(this.repetitionHistoryBuffer[offset + j] != repetitionState[j])
+                  {
+                    equal = false;
+                    break;
+                  }
+              }
+
+            if(equal)
+              count++;
+          }
+
+        return count;
       }
 
     /**********************************************************************************************
